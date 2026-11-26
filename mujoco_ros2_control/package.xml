@@ -19,6 +19,12 @@
 
   <depend>urdf</depend>
 
+  <!-- find_package(... REQUIRED) in CMakeLists.txt; not declared upstream -->
+  <depend>std_msgs</depend>
+  <depend>generate_parameter_library</depend>
+  <depend>tf2_ros</depend>
+  <build_depend>ament_lint_auto</build_depend>
+
   <!-- Runtime deps of the xacro2mjcf.py / urdf2mjcf.py / prepare_terrain.py scripts -->
   <exec_depend>urdfdom_py</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
