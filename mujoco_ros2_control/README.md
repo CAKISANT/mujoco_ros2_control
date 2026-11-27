@@ -307,6 +307,11 @@ A depth-camera node can be mounted in two ways. Both publish the same topics and
 
 Every MuJoCo `<camera>` declared under a `<reference>` body automatically spawns a depth-camera node named after the camera. The body the camera lives in defines its pose, and the vertical FOV comes from the MJCF `fovy`. The horizontal FOV follows from the `width`/`height` aspect ratio (square pixels). These cameras are always created and ignore the `enabled` flag.
 
+An explicit MJCF `resolution` on a fixed `<camera>` overrides the `width`/`height`
+parameters for the published images. When the camera also sets `sensorsize` with
+focal/principal intrinsics (`focal`/`focalpixel`, `principal`/`principalpixel`),
+`camera_info` is computed from those MJCF intrinsics instead of `fovy`.
+
 ```xml
 <reference name="camera_link">
     <camera name="camera" mode="fixed" fovy="45" quat="0.5 0.5 -0.5 -0.5"/>
