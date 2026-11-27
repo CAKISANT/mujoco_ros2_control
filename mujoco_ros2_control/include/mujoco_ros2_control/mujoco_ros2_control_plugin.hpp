@@ -60,7 +60,10 @@
 #include <map>
 #include <mutex>
 #include <cmath>
+#include <cstdint>
 #include <ctime>
+#include <condition_variable>
+#include <optional>
 
 // ROS
 #include "rclcpp/rclcpp.hpp"
@@ -86,6 +89,7 @@
 #include "std_msgs/msg/empty.hpp"
 #include "std_msgs/msg/float64_multi_array.hpp"
 #include "geometry_msgs/msg/pose.hpp"
+#include "geometry_msgs/msg/twist_stamped.hpp"
 #include "rosgraph_msgs/msg/clock.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "mujoco_ros2_control/srv/set_body_pose.hpp"
@@ -257,6 +261,35 @@ namespace mujoco_ros2_control
             const std::shared_ptr<mujoco_ros2_control::srv::GetBodyState::Request> request,
             std::shared_ptr<mujoco_ros2_control::srv::GetBodyState::Response> response);
 
+        /**
+         * @brief Service /sim/puck_reset: places the free puck at its model origin with zero velocity.
+         *
+         * The simulation thread applies the reset between physics steps. The response is sent after
+         * it has been applied, or with success=false if that takes longer than kPuckResetTimeout
+         * (for example while the simulation is paused, or in synchronous mode until the next
+         * StepSimulation call).
+         */
+        void puckResetCallback(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
+                               std::shared_ptr<std_srvs::srv::Trigger::Response> response);
+
+        /**
+         * @brief Topic /sim/puck_shot: queues a one-shot puck velocity, applied at the next physics step.
+         *
+         * The frame must be "world" (the MuJoCo world frame) or "playfield" (the MuJoCo body of
+         * that name; rotated into the world frame when applied). Angular velocity is set to zero.
+         */
+        void puckShotCallback(const geometry_msgs::msg::TwistStamped::SharedPtr message);
+
+        /**
+         * @brief Applies queued puck commands. Called from advanceSimulationStep() before each
+         * physics step, so it covers the autonomous loop and synchronous StepSimulation alike.
+         * Takes sim_mutex_ itself; the caller must not hold it.
+         */
+        void applyPendingPuckCommands();
+
+        /** @brief Restores the puck free joint to its model origin and zeroes its velocity. Requires sim_mutex_. */
+        void resetPuckToOrigin();
+
         std::shared_ptr<rclcpp::Node> nh_; ///< ROS2 node handle
 
         // Parameters from ROS2 using generate_parameter_library
@@ -281,6 +314,20 @@ namespace mujoco_ros2_control
         rclcpp::Service<mujoco_ros2_control::srv::SetBodyPose>::SharedPtr mujoco_set_body_pose_service_; ///< Service to teleport a free body (e.g. the cube) to a new pose
         rclcpp::Service<mujoco_ros2_control::srv::StepSimulation>::SharedPtr mujoco_step_simulation_service_;
         rclcpp::Service<mujoco_ros2_control::srv::GetBodyState>::SharedPtr mujoco_get_body_state_service_;
+
+        // Puck control for the air-hockey model (free joint "puck_free", body "playfield").
+        rclcpp::CallbackGroup::SharedPtr puck_reset_callback_group_; ///< Keeps the blocking reset off the default group
+        rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr puck_reset_service_; ///< /sim/puck_reset
+        rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr puck_shot_subscription_; ///< /sim/puck_shot
+        int puck_joint_id_{-1}; ///< Free-joint id of the puck, -1 if the model has no such joint
+        int playfield_body_id_{-1}; ///< Body "playfield" for shots in that frame, -1 if missing
+        // Requests from the service and topic callbacks, consumed by the simulation thread.
+        std::mutex puck_command_mutex_;
+        std::condition_variable puck_command_cv_;
+        bool puck_reset_pending_{false};
+        uint64_t puck_reset_requested_count_{0}; ///< Incremented for each accepted reset request
+        uint64_t puck_reset_applied_count_{0}; ///< Latest reset request applied to mujoco_data_
+        std::optional<geometry_msgs::msg::TwistStamped> puck_shot_pending_; ///< Latest unapplied shot
 
         // Mujoco-related variables
         mjModel* mujoco_model_{}; ///< Pointer to the Mujoco model

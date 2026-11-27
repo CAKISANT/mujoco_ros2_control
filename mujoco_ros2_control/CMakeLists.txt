@@ -127,6 +127,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
     srv/SetBodyPose.srv
     srv/StepSimulation.srv
     srv/GetBodyState.srv
+    # ServeManual is used by air_hockey_sim/scripts/puck_serve_node.py and player_ui.py.
+    srv/ServeManual.srv
     DEPENDENCIES builtin_interfaces geometry_msgs
 )
 
@@ -167,6 +169,7 @@ set_target_properties(${MUJOCO_ROS2_CONTROL_NODE_TARGET}
 
 ament_target_dependencies(${MUJOCO_ROS2_CONTROL_NODE_TARGET}
     controller_manager
+    geometry_msgs
     hardware_interface
     rclcpp
     urdf

@@ -54,6 +54,13 @@
 int const kSchedPriority = 50;
 constexpr auto kPausedClockHeartbeatPeriod = std::chrono::milliseconds(100);
 
+// The puck hooks assume the air-hockey model has a free joint named "puck_free".
+char const kPuckJointName[] = "puck_free";
+// /sim/puck_shot also accepts velocities in the frame of this body.
+char const kPlayfieldBodyName[] = "playfield";
+// How long /sim/puck_reset waits for the simulation thread to apply the reset.
+auto const kPuckResetTimeout = std::chrono::seconds(2);
+
 namespace mujoco_ros2_control {
 MujocoRos2Control::MujocoRos2Control(rclcpp::Node::SharedPtr &node) : nh_(node) {
   // set up the parameter listener
@@ -109,6 +116,35 @@ MujocoRos2Control::MujocoRos2Control(rclcpp::Node::SharedPtr &node) : nh_(node) 
   if (!init_mujoco()) {
     return;
   }
+
+  // The puck hooks need the free puck joint.
+  puck_joint_id_ = mj_name2id(mujoco_model_, mjOBJ_JOINT, kPuckJointName);
+  if (puck_joint_id_ >= 0 && mujoco_model_->jnt_type[puck_joint_id_] != mjJNT_FREE) {
+    RCLCPP_WARN(nh_->get_logger(), "Joint '%s' is not a free joint; puck hooks are disabled", kPuckJointName);
+    puck_joint_id_ = -1;
+  }
+  if (puck_joint_id_ < 0) {
+    RCLCPP_WARN(nh_->get_logger(),
+                "Model has no free joint '%s'; /sim/puck_reset and /sim/puck_shot will be refused",
+                kPuckJointName);
+  }
+  // Shots in the playfield frame are rotated with this body into the world frame.
+  playfield_body_id_ = mj_name2id(mujoco_model_, mjOBJ_BODY, kPlayfieldBodyName);
+  if (puck_joint_id_ >= 0 && playfield_body_id_ < 0) {
+    RCLCPP_WARN(nh_->get_logger(),
+                "Model has no body '%s'; /sim/puck_shot accepts only the 'world' frame",
+                kPlayfieldBodyName);
+  }
+  // The reset callback blocks until the sim thread applies it. Its own callback group keeps the
+  // node's other services (StepSimulation in synchronous mode, play/pause) available meanwhile.
+  puck_reset_callback_group_ = nh_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  puck_reset_service_ = nh_->create_service<std_srvs::srv::Trigger>(
+      "/sim/puck_reset",
+      std::bind(&MujocoRos2Control::puckResetCallback, this, std::placeholders::_1, std::placeholders::_2),
+      rclcpp::ServicesQoS(), puck_reset_callback_group_);
+  puck_shot_subscription_ = nh_->create_subscription<geometry_msgs::msg::TwistStamped>(
+      "/sim/puck_shot", rclcpp::SystemDefaultsQoS(),
+      std::bind(&MujocoRos2Control::puckShotCallback, this, std::placeholders::_1));
 
   if (mujoco_model_->nkey > 0) {
     mj_resetDataKeyframe(mujoco_model_, mujoco_data_, 0);
@@ -278,6 +314,9 @@ void MujocoRos2Control::updateControllersAtCurrentTime() {
 }
 
 void MujocoRos2Control::advanceSimulationStep() {
+  // Apply queued /sim/puck_reset and /sim/puck_shot requests between physics steps.
+  // Both the autonomous loop and synchronous StepSimulation step through here.
+  applyPendingPuckCommands();
   {
     std::lock_guard<std::mutex> sim_lock(sim_mutex_);
     updateControllersAtCurrentTime();
@@ -723,6 +762,119 @@ void mujoco_ros2_control::MujocoRos2Control::mujocoGetBodyStateCallback(
   response->twist.linear.z = velocity[5];
   response->success = true;
   response->message = "Body state returned in the world frame.";
+}
+
+void mujoco_ros2_control::MujocoRos2Control::puckResetCallback(
+    const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
+    std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
+  (void)request;
+  if (puck_joint_id_ < 0) {
+    response->success = false;
+    response->message = "Model has no free puck joint; nothing was reset.";
+    return;
+  }
+
+  std::unique_lock<std::mutex> lock(puck_command_mutex_);
+  // A reset discards any shot queued before it, so the puck is not launched from its old position.
+  puck_shot_pending_.reset();
+  puck_reset_pending_ = true;
+  const uint64_t ticket = ++puck_reset_requested_count_;
+  const bool applied = puck_command_cv_.wait_for(lock, kPuckResetTimeout, [this, ticket] {
+    return puck_reset_applied_count_ >= ticket;
+  });
+  response->success = applied;
+  response->message = applied
+      ? "Puck reset to its origin."
+      : "Puck reset was not applied within 2 s; the simulation may be paused. It applies when the simulation runs.";
+}
+
+void mujoco_ros2_control::MujocoRos2Control::puckShotCallback(
+    const geometry_msgs::msg::TwistStamped::SharedPtr message) {
+  if (puck_joint_id_ < 0) {
+    RCLCPP_WARN(nh_->get_logger(), "Ignoring /sim/puck_shot: model has no free puck joint");
+    return;
+  }
+  const std::string & frame = message->header.frame_id;
+  if (frame != "world" && frame != kPlayfieldBodyName) {
+    RCLCPP_WARN(nh_->get_logger(), "Ignoring /sim/puck_shot in frame '%s'; use 'world' or '%s'",
+                frame.c_str(), kPlayfieldBodyName);
+    return;
+  }
+  if (frame == kPlayfieldBodyName && playfield_body_id_ < 0) {
+    RCLCPP_WARN(nh_->get_logger(), "Ignoring /sim/puck_shot in frame '%s': the model has no such body",
+                kPlayfieldBodyName);
+    return;
+  }
+  const auto & linear = message->twist.linear;
+  if (!std::isfinite(linear.x) || !std::isfinite(linear.y) || !std::isfinite(linear.z)) {
+    RCLCPP_WARN(nh_->get_logger(), "Ignoring /sim/puck_shot with a non-finite velocity");
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(puck_command_mutex_);
+  puck_shot_pending_ = *message;
+}
+
+void mujoco_ros2_control::MujocoRos2Control::applyPendingPuckCommands() {
+  bool reset = false;
+  uint64_t reset_ticket = 0;
+  std::optional<geometry_msgs::msg::TwistStamped> shot;
+  {
+    std::lock_guard<std::mutex> lock(puck_command_mutex_);
+    if (!puck_reset_pending_ && !puck_shot_pending_) {
+      return;
+    }
+    reset = puck_reset_pending_;
+    reset_ticket = puck_reset_requested_count_;
+    puck_reset_pending_ = false;
+    shot.swap(puck_shot_pending_);
+  }
+
+  {
+    // The reset runs first, so a shot queued with a reset starts from the origin.
+    std::lock_guard<std::mutex> sim_lock(sim_mutex_);
+    if (reset) {
+      resetPuckToOrigin();
+    }
+    if (shot) {
+      // The linear velocity of a free joint is in the world frame; a playfield shot is
+      // rotated with the current playfield body orientation (xmat maps body to world).
+      const auto & linear = shot->twist.linear;
+      const mjtNum velocity[3] = {linear.x, linear.y, linear.z};
+      mjtNum world_velocity[3] = {linear.x, linear.y, linear.z};
+      if (shot->header.frame_id == kPlayfieldBodyName) {
+        mju_mulMatVec3(world_velocity, mujoco_data_->xmat + 9 * playfield_body_id_, velocity);
+      }
+      const int dof_adr = mujoco_model_->jnt_dofadr[puck_joint_id_];
+      for (int i = 0; i < 3; ++i) {
+        mujoco_data_->qvel[dof_adr + i] = world_velocity[i];
+      }
+      for (int i = 3; i < 6; ++i) {
+        mujoco_data_->qvel[dof_adr + i] = 0.0;
+      }
+    }
+  }
+
+  if (reset) {
+    std::lock_guard<std::mutex> lock(puck_command_mutex_);
+    puck_reset_applied_count_ = reset_ticket;
+    puck_command_cv_.notify_all();
+  }
+}
+
+void mujoco_ros2_control::MujocoRos2Control::resetPuckToOrigin() {
+  const int qpos_adr = mujoco_model_->jnt_qposadr[puck_joint_id_];
+  const int dof_adr = mujoco_model_->jnt_dofadr[puck_joint_id_];
+  // A free joint has 7 position values (xyz and quaternion) and 6 velocity values.
+  // qpos0 holds the body pose from the MJCF, which is the table-centre origin for the puck.
+  for (int i = 0; i < 7; ++i) {
+    mujoco_data_->qpos[qpos_adr + i] = mujoco_model_->qpos0[qpos_adr + i];
+  }
+  for (int i = 0; i < 6; ++i) {
+    mujoco_data_->qvel[dof_adr + i] = 0.0;
+    mujoco_data_->qacc_warmstart[dof_adr + i] = 0.0;
+  }
+  mj_forward(mujoco_model_, mujoco_data_);
 }
 }  // namespace mujoco_ros2_control
 
