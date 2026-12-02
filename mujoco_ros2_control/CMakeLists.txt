@@ -65,6 +65,9 @@ FetchContent_Declare(
 # Optionally set MuJoCo build options
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(MUJOCO_TEST_PYTHON_UTIL OFF CACHE BOOL "" FORCE)
+# MuJoCo's own tests and benchmarks are not needed. MuJoCo 3.9.0 pins google/benchmark to a
+# commit that no branch or tag of that repository contains any more, so fetching it fails.
+set(MUJOCO_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
 set(BUILD_SIMULATE ON CACHE BOOL "" FORCE)
